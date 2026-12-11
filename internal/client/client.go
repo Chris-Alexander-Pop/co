@@ -47,15 +47,43 @@ func (c *Client) Healthy() error {
 }
 
 type meta struct {
-	Kind  string   `json:"kind"`
-	Name  string   `json:"name"`
-	Jobs  int      `json:"jobs"`
-	Build []string `json:"build,omitempty"`
-	Pull  []string `json:"pull,omitempty"`
+	Kind       string   `json:"kind"`
+	Name       string   `json:"name"`
+	Jobs       int      `json:"jobs"`
+	Build      []string `json:"build,omitempty"`
+	Pull       []string `json:"pull,omitempty"`
+	ProjectKey string   `json:"project_key,omitempty"`
 }
 
 func (c *Client) SubmitAur(name string) (*queue.Job, error) {
 	return c.post(meta{Kind: queue.KindAur, Name: name}, nil)
+}
+
+// SubmitAurBatch enqueues a wave of AUR packages in one request.
+func (c *Client) SubmitAurBatch(pkgs []queue.AurBuild) ([]queue.Job, error) {
+	body, err := json.Marshal(map[string]any{"packages": pkgs})
+	if err != nil {
+		return nil, err
+	}
+	req, err := c.authReq(http.MethodPost, "/v1/jobs/aur-batch", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusAccepted {
+		b, _ := io.ReadAll(res.Body)
+		return nil, fmt.Errorf("submit: %s: %s", res.Status, bytes.TrimSpace(b))
+	}
+	var jobs []queue.Job
+	if err := json.NewDecoder(res.Body).Decode(&jobs); err != nil {
+		return nil, err
+	}
+	return jobs, nil
 }
 
 func (c *Client) SubmitTree(kind, name string, jobs int, tarGz []byte) (*queue.Job, error) {
@@ -67,7 +95,12 @@ func (c *Client) SubmitStrategy(name string, jobs int, build, pull []string, tar
 }
 
 func (c *Client) SubmitCommand(name string, jobs int, argv []string, tarGz []byte) (*queue.Job, error) {
-	return c.post(meta{Kind: queue.KindCommand, Name: name, Jobs: jobs, Build: argv}, tarGz)
+	return c.SubmitCommandProject(name, jobs, argv, "", tarGz)
+}
+
+// SubmitCommandProject submits a command that reuses a stable work directory on the builder.
+func (c *Client) SubmitCommandProject(name string, jobs int, argv []string, projectKey string, tarGz []byte) (*queue.Job, error) {
+	return c.post(meta{Kind: queue.KindCommand, Name: name, Jobs: jobs, Build: argv, ProjectKey: projectKey}, tarGz)
 }
 
 func (c *Client) post(m meta, tarGz []byte) (*queue.Job, error) {

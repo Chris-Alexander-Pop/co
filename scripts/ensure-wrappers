@@ -1,0 +1,157 @@
+#!/bin/sh
+# Point mise's cargo and go at co, and keep the real compilers parked.
+# rustup and mise put the upstream binaries back on upgrade; run this after activate.
+# Only ELF compilers are moved. A wrapper is never parked over the real binary.
+set -eu
+
+co=${CO_BIN:-"$HOME/.local/bin/co"}
+real=$HOME/.local/share/co/real
+mkdir -p -- "$real"
+
+case $co in
+  *[[:space:]]*|*"'"*)
+    printf 'co-ensure-wrappers: CO_BIN must not contain spaces or quotes\n' >&2
+    exit 1
+    ;;
+esac
+
+is_elf() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  magic=$(od -An -N4 -tx1 -- "$1" | tr -d ' \n')
+  [ "$magic" = "7f454c46" ]
+}
+
+# Match the Go check: the script must contain the bytes "co exec".
+# The quoted form "co' exec" is a wrapper too, and must not be parked.
+is_wrapper() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  head -c 512 -- "$1" | grep -q -e 'co exec' -e "co' exec" -e 'co" exec'
+}
+
+install_key() {
+  basename -- "$(dirname -- "$(dirname -- "$1")")"
+}
+
+# Drop a previous ensure's single-file park when it saved a script there.
+for stale in "$real/cargo" "$real/go"; do
+  if [ -f "$stale" ] && [ ! -L "$stale" ] && ! is_elf "$stale"; then
+    rm -f -- "$stale"
+  fi
+done
+
+write_wrapper() {
+  tool=$1
+  dest=$2
+  tmp=$(mktemp "${dest}.XXXXXX")
+  # $co stays unquoted in the file so the bytes "co exec" are present.
+  printf '%s\n' '#!/bin/sh' "exec $co exec $tool \"\$@\"" >"$tmp"
+  chmod 755 "$tmp"
+  mv -f -- "$tmp" "$dest"
+}
+
+# Move dest (.../<key>/bin/<tool>) to $real/<tool>/<key>/bin/<tool>.
+# The bin/ directory is required: go derives GOROOT from it, and cargo finds rustc beside itself.
+park_elf() {
+  tool=$1
+  dest=$2
+  key=$(install_key "$dest")
+  parked=$real/$tool/$key/bin/$tool
+  mkdir -p -- "$(dirname -- "$parked")"
+  if is_wrapper "$dest"; then
+    if is_elf "$parked"; then
+      return 0
+    fi
+    printf 'co-ensure-wrappers: %s is a wrapper but %s is not an ELF\n' "$dest" "$parked" >&2
+    return 1
+  fi
+  if [ -L "$dest" ]; then
+    printf 'co-ensure-wrappers: refusing to park symlink %s\n' "$dest" >&2
+    return 1
+  fi
+  if ! is_elf "$dest"; then
+    printf 'co-ensure-wrappers: refusing to park non-ELF %s\n' "$dest" >&2
+    return 1
+  fi
+  mv -f -- "$dest" "$parked"
+  chmod 755 "$parked"
+}
+
+link_siblings() {
+  install_bin=$1
+  park_bin=$2
+  tool=$3
+  for src in "$install_bin"/*; do
+    [ -e "$src" ] || continue
+    name=$(basename -- "$src")
+    [ "$name" = "$tool" ] && continue
+    if is_wrapper "$src"; then
+      continue
+    fi
+    ln -sfn -- "$src" "$park_bin/$name"
+  done
+}
+
+# go finds src, pkg, and lib relative to the directory that contains bin/.
+link_goroot() {
+  install=$1
+  park=$2
+  for item in "$install"/*; do
+    [ -e "$item" ] || continue
+    name=$(basename -- "$item")
+    [ "$name" = "bin" ] && continue
+    ln -sfn -- "$item" "$park/$name"
+  done
+}
+
+wrap_tool() {
+  tool=$1
+  dest=$2
+  install_root=$3
+  park_elf "$tool" "$dest"
+  key=$(install_key "$dest")
+  park=$real/$tool/$key
+  if [ "$tool" = "go" ]; then
+    link_goroot "$install_root" "$park"
+  fi
+  link_siblings "$(dirname -- "$dest")" "$park/bin" "$tool"
+  write_wrapper "$tool" "$dest"
+}
+
+for dest in "$HOME"/.rustup/toolchains/*/bin/cargo; do
+  [ -e "$dest" ] || continue
+  [ -L "$dest" ] && continue
+  wrap_tool cargo "$dest" "$(dirname -- "$(dirname -- "$dest")")"
+done
+
+cargo_bin=$HOME/.cargo/bin/cargo
+have_cargo=0
+for parked in "$real"/cargo/*/bin/cargo; do
+  if is_elf "$parked"; then
+    have_cargo=1
+    break
+  fi
+done
+if [ "$have_cargo" -eq 1 ]; then
+  if [ -L "$cargo_bin" ] || { [ -e "$cargo_bin" ] && ! is_wrapper "$cargo_bin" && ! is_elf "$cargo_bin"; }; then
+    rm -f -- "$cargo_bin"
+  fi
+  if [ ! -e "$cargo_bin" ] || is_wrapper "$cargo_bin"; then
+    write_wrapper cargo "$cargo_bin"
+  fi
+fi
+
+for dir in "$HOME"/.local/share/mise/installs/go/*; do
+  [ -d "$dir" ] || continue
+  [ -L "$dir" ] && continue
+  dest=$dir/bin/go
+  [ -e "$dest" ] || continue
+  [ -L "$dest" ] && continue
+  wrap_tool go "$dest" "$dir"
+done
+
+if is_wrapper "$HOME/.local/bin/cargo"; then
+  rm -f -- "$HOME/.local/bin/cargo"
+fi
+if is_wrapper "$HOME/.local/bin/go"; then
+  rm -f -- "$HOME/.local/bin/go"
+fi

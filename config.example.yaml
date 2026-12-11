@@ -4,7 +4,21 @@ token: change-me
 # local: build on this machine when the queue is down
 # cancel: exit non-zero so the caller (topgrade) shows a failed step
 fallback: local
+# Where AUR builds run for `co aur` and for the yay/pacman shell functions.
+# compile: compilation offload (the queue). cache: build here, upload ccache, delete the seed.
+# local: yay on this machine. Override one run with --mode local|compile|cache.
+# topgrade --mode and topgrade --fallback override this file for that run.
+pkg_mode: compile
 # Threads for a strategy build and for `co --command`. Keep this at or under the server's CO_CPUS.
 # Two strategy builds run together when the threads fit.
-# makepkg and AUR take every core the server allows, one package at a time.
+# A lone parallel AUR package still uses every core. Serial packages reserve one, and independent packages share the machine.
 jobs: 16
+# rsync host and the co container. Point url at the tailnet address when the client is another machine.
+ssh: deploy
+container: deploy-co-1
+# stage: pull the cache down, compile here, push it back, delete the local copy
+# remote: compile on the builder. A target/ made there stays there
+# local: compile here and keep the cache
+mode: stage
+# cargo check, including rust-analyzer. remote keeps target/ from growing back on this machine.
+check: remote

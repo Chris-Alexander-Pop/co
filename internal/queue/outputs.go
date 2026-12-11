@@ -42,9 +42,8 @@ func findInPath(name string, env []string) string {
 	return ""
 }
 
-func (q *Queue) stageCommandOutputs(job *Job) error {
-	src := q.SrcDir(job.ID)
-	rels, err := outputRels(src)
+func (q *Queue) stageCommandOutputs(job *Job, dir string) error {
+	rels, err := outputRels(dir)
 	if err != nil || len(rels) == 0 {
 		return err
 	}
@@ -55,7 +54,7 @@ func (q *Queue) stageCommandOutputs(job *Job) error {
 	if err != nil {
 		return err
 	}
-	packErr := archive.PackPaths(src, rels, f)
+	packErr := archive.PackPaths(dir, rels, f)
 	closeErr := f.Close()
 	if packErr != nil {
 		return packErr

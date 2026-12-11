@@ -38,7 +38,10 @@ func usage() {
 		{"--command", "<command...>", "run it on the builder and bring binaries back. --bg, --fallback, and --seed-cache come first"},
 		{"", "[--bg] [--seed-cache] [--fallback local|cancel]", "build this directory from its strategy, or its PKGBUILD"},
 		{"makepkg", "[--no-install] [--bg] [--seed-cache] [--fallback local|cancel]", "build this PKGBUILD on the queue and install it"},
-		{"aur", "upgrade [--fallback local|cancel]", "upgrade AUR packages via the queue"},
+		{"aur", "upgrade|install [--mode local|compile|cache]", "AUR on the queue, on this machine, or into the builder cache"},
+		{"pkg", "[--mode local|compile|cache] yay|pacman [args...]", "same router the yay and pacman shell functions call"},
+		{"exec", "cargo|go [args...]", "stage, remote, or local compile for Go and Rust"},
+		{"cache", "adopt", "upload Go and Rust caches, then delete the local copies"},
 		{"status", "[--once]", "live build meter, or one snapshot"},
 		{"finish", "", "install the newest finished build"},
 		{"logs", "[id]", "print the raw build log"},
@@ -73,6 +76,12 @@ func run(cmd string, args []string) error {
 		return cmdMakepkg(args)
 	case "aur":
 		return cmdAur(args)
+	case "pkg":
+		return cmdPkg(args)
+	case "exec":
+		return cmdExec(args)
+	case "cache":
+		return cmdCache(args)
 	case "status":
 		return cmdStatus(args)
 	case "finish":

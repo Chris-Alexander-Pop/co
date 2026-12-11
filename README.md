@@ -16,7 +16,7 @@ co --bg --command cargo test
 co --seed-cache --command cargo build --release
 ```
 
-`co` is a client. `co-queue` is the server, meant to run in the Arch container in `deploy/`. It fills the builder's CPUs. A strategy build uses the `jobs` count from the client, and two of those run side by side when the threads fit. `co --command` and package builds (`makepkg`, AUR) take the whole machine one at a time. They install packages into the same container, and command jobs share one cargo home.
+`co` is a client. `co-queue` is the server, meant to run in the Arch container in `deploy/`. It fills the builder's CPUs. A strategy build uses the `jobs` count from the client, and two of those run side by side when the threads fit. `co --command` stays one at a time, because command jobs share one cargo home. AUR and makepkg compiles share the machine: a package whose build does not run a parallel build system reserves one core, up to four package compiles run at once, and a lone parallel package still uses every core. pacman on the builder stays one call at a time.
 
 Submitting the same tree again does not queue a second job and does not unpack over the one already there. The call returns the job that is queued, running, or finished with that same source, build commands, and pull list. A failed job can be submitted again. An AUR package that is already queued or running is not submitted twice. A later upgrade of that package still queues, because the recipe is fetched when the build starts.
 
@@ -37,7 +37,11 @@ co --seed-cache      build here, upload ccache/Go/Cargo caches, prune local seed
 co status            live board: cores, running builds, queue, ETA
 co finish            install the newest finished build into its project directory
 co makepkg           build the PKGBUILD here and install the package
-co aur upgrade       upgrade AUR packages through the queue
+co aur upgrade       upgrade AUR packages. Mode comes from pkg_mode, or --mode
+co aur install PKG   install one AUR package the same way
+co pkg yay|pacman    route a package command. The shell yay and pacman functions call this
+co exec cargo|go     stage, remote, or local. mise's cargo and go call this
+co cache adopt       upload Go and Rust caches, then delete the local copies
 co logs [id]         print the raw build log
 ```
 
@@ -97,10 +101,52 @@ These caches stay on purpose. They are what make the next build faster:
 
 `jobs` in the client config is the `make -j` count for a strategy or a tree you upload. Keep it at or under `CO_CPUS` on the server. The server clamps to that budget and exports `MAKEFLAGS`, `NINJAFLAGS`, and `CMAKE_BUILD_PARALLEL_LEVEL` to match. Set `CO_CPUS` and `CO_CPU_LIMIT` in `deploy/.env` when the container should leave cores free for other work. That file is gitignored. `co status` draws those cores, the jobs still waiting, and an ETA. The ETA starts from the last successful build of that project (how long it took, and its files per second) and then scales by this run's own average speed. The first build of a project has no last run, so that one uses this session's average against the meter's remaining files, and it becomes the baseline for the next one. `GET /v1/host` reports `cpus`, `busy`, `running`, and `queued`.
 
+## Go and Rust caches
+
+`co exec cargo …` and `co exec go …` keep the compile caches on the builder. mise's `cargo` and `go` are those wrappers: the real compilers are parked in `~/.local/share/co/real`, and `co-ensure-wrappers` puts the wrappers back after a rustup or mise reinstall. `CO_MODE` overrides the config for one run.
+
+- `mode: stage` pulls the cache down, compiles here, pushes it back, and deletes the local copy only after the upload finishes. This is the default for `build`, `test`, `clippy`, and `install`.
+- `check: remote` compiles `cargo check` on the builder. That is the default, so rust-analyzer does not fill `target/` again. The builder keeps that `target/` under `/var/cache/co/work/<project>`. It is not downloaded. Incremental data is tied to the absolute path that produced it, and the builder path is not this machine's path.
+- `local`, or a builder that cannot be reached, compiles here and leaves the cache here. The next `stage` that can reach the builder uploads it.
+
+A laptop `target/` snapshot is named from `/etc/machine-id`, the project path, and `rustc -vV`. `co cache adopt` uploads the `target/` in the current directory, `~/.cargo/registry`, `~/.cargo/git`, and the Go build and module caches, then deletes those local copies. `~/.cargo/bin` stays. Top-level binaries in `target/debug` and `target/release` are put back so the program you just built still runs.
+
+`cargo metadata`, `cargo fmt`, `cargo tree`, and `go env` do not sync.
+
+## Where an AUR build runs
+
+`pkg_mode` in `~/.config/co/config.yaml` is the default. `--mode` overrides it for one run.
+
+- `local` runs `yay` on this machine
+- `compile` is compilation offload: the queue builds the package and this machine installs it. When the queue is down, `fallback` decides
+- `cache` is cache offload: `yay` builds here with an isolated ccache, that cache is uploaded to the builder, and the local seed is deleted. A down queue uses `fallback` too: `local` skips the upload, `cancel` fails the run
+
+```
+co aur upgrade --mode compile
+co aur upgrade --mode cache
+co aur install --mode local pkgname
+```
+
+`--ignore pkg` skips a package. Repo sync stays on this machine either way. Official packages are already built.
+
+The shell functions `yay` and `pacman` call `co pkg`, which uses the same mode. A query, a remove, or `yay --repo` goes straight to the real binary. `yay -Syu` and `pacman -Syu` sync the repos here, then run the AUR half in the selected mode. `yay -S pkg` sends an AUR package through `co aur install`. `yay --mode local` keeps yay's own prompts.
+
+`sudo pacman` does not see a shell function. `pacman -Syu` is enough; pacman asks for the password itself.
+
 ## Topgrade
 
-A custom command can call `co aur upgrade`. Pacman itself stays on the laptop. When the queue is down and `fallback` is `local`, that command builds with `yay` here instead.
+Topgrade does not use shell functions. `~/.local/bin/topgrade` takes the same mode flags and hands them to the AUR step. Official packages still go through `yay --repo`.
 
-Each package base is built, pulled back, and installed here before the next one starts. Split packages share one repo: `gcc14-libs` is cloned as `gcc14`. AUR dependencies that pacman cannot install, such as `unionfs-fuse` or `libudev0-shim`, are built and installed first. If the builder cannot install the result, the package file is still pulled and installed here.
+```
+topgrade
+topgrade --compile
+topgrade --cache --fallback cancel
+topgrade --local
+topgrade --mode cache
+```
+
+With no `--mode`, the AUR step uses `pkg_mode`. With no `--fallback`, it uses `fallback`. `compile` and `cache` both honor that when the queue is down.
+
+Independent package bases build at the same time. A base that depends on another base in the same run waits until that dependency is installed on the builder and here. Split packages share one repo: `gcc14-libs` is cloned as `gcc14`. AUR dependencies that pacman cannot install, such as `unionfs-fuse` or `libudev0-shim`, are built and installed first. If the builder cannot install the result, the package file is still pulled and installed here.
 
 If a package fails and there is no package file, co asks whether to skip it and continue. Packages already installed stay installed.

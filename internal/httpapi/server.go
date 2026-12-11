@@ -36,6 +36,7 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, s.Q.List())
 	}))
 	mux.HandleFunc("POST /v1/jobs", s.authed(s.create))
+	mux.HandleFunc("POST /v1/jobs/aur-batch", s.authed(s.aurBatch))
 	mux.HandleFunc("POST /v1/cache", s.authed(s.cache))
 	mux.HandleFunc("GET /v1/jobs/{id}", s.authed(s.one))
 	mux.HandleFunc("GET /v1/jobs/{id}/log", s.authed(s.log))
@@ -55,7 +56,7 @@ func (s *Server) goCacheDir() string {
 	if s.GoCache != "" {
 		return s.GoCache
 	}
-	return deps.GoCache
+	return deps.GoCacheDir()
 }
 
 func (s *Server) cargoHomeDir() string {
@@ -77,11 +78,28 @@ func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 }
 
 type createReq struct {
-	Kind  string   `json:"kind"`
-	Name  string   `json:"name"`
-	Jobs  int      `json:"jobs"`
-	Build []string `json:"build"`
-	Pull  []string `json:"pull"`
+	Kind       string   `json:"kind"`
+	Name       string   `json:"name"`
+	Jobs       int      `json:"jobs"`
+	Build      []string `json:"build"`
+	Pull       []string `json:"pull"`
+	ProjectKey string   `json:"project_key,omitempty"`
+}
+
+func (s *Server) aurBatch(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Packages []queue.AurBuild `json:"packages"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	jobs, err := s.Q.SubmitAurBatch(req.Packages)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, jobs)
 }
 
 func (s *Server) create(w http.ResponseWriter, r *http.Request) {
@@ -119,7 +137,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		case queue.KindStrategy:
 			job, err = s.Q.SubmitStrategy(req.Name, req.Jobs, req.Build, req.Pull, body)
 		case queue.KindCommand:
-			job, err = s.Q.SubmitCommand(req.Name, req.Jobs, req.Build, body)
+			job, err = s.Q.SubmitCommandProject(req.Name, req.Jobs, req.Build, req.ProjectKey, body)
 		default:
 			job, err = s.Q.SubmitTree(req.Kind, req.Name, req.Jobs, body)
 		}

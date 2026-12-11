@@ -281,6 +281,40 @@ func TestDoesNotSkipAJobThatDoesNotFit(t *testing.T) {
 
 func TestAurDoesNotOverlap(t *testing.T) {
 	var mu sync.Mutex
+	var n, max int
+	q, err := newQueue(t.TempDir(), func(job *Job, _ string, _ func(string)) error {
+		if job.dropPrep != nil {
+			job.dropPrep()
+		}
+		if job.Jobs != 1 {
+			t.Errorf("%s reserved %d cores", job.Name, job.Jobs)
+		}
+		mu.Lock()
+		n++
+		if n > max {
+			max = n
+		}
+		mu.Unlock()
+		time.Sleep(40 * time.Millisecond)
+		mu.Lock()
+		n--
+		mu.Unlock()
+		return nil
+	}, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.SubmitAurBatch([]AurBuild{{Name: "a"}, {Name: "b"}}); err != nil {
+		t.Fatal(err)
+	}
+	waitSettled(t, q, 2)
+	if max < 2 {
+		t.Fatalf("serial packages did not overlap (max %d)", max)
+	}
+}
+
+func TestSubmitAurTakesTheMachine(t *testing.T) {
+	var mu sync.Mutex
 	var n int
 	q, err := newQueue(t.TempDir(), func(job *Job, _ string, _ func(string)) error {
 		mu.Lock()
@@ -300,6 +334,201 @@ func TestAurDoesNotOverlap(t *testing.T) {
 	}
 	q.SubmitAur("a")
 	q.SubmitAur("b")
+	waitSettled(t, q, 2)
+}
+
+func TestParallelPackagesSplitCores(t *testing.T) {
+	got := make(chan int, 4)
+	q, err := newQueue(t.TempDir(), func(job *Job, _ string, _ func(string)) error {
+		if job.dropPrep != nil {
+			job.dropPrep()
+		}
+		got <- job.Jobs
+		return nil
+	}, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.SubmitAurBatch([]AurBuild{{Name: "a", Parallel: true}, {Name: "b", Parallel: true}}); err != nil {
+		t.Fatal(err)
+	}
+	shares := map[int]int{}
+	deadline := time.After(2 * time.Second)
+	for len(shares) < 2 && shares[4] < 2 {
+		select {
+		case n := <-got:
+			shares[n]++
+		case <-deadline:
+			t.Fatalf("shares %v", shares)
+		}
+	}
+	if shares[4] != 2 {
+		t.Fatalf("shares %v", shares)
+	}
+}
+
+func TestLoneParallelTakesEveryCore(t *testing.T) {
+	got := make(chan int, 1)
+	q, err := newQueue(t.TempDir(), func(job *Job, _ string, _ func(string)) error {
+		if job.dropPrep != nil {
+			job.dropPrep()
+		}
+		got <- job.Jobs
+		return nil
+	}, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.SubmitAurBatch([]AurBuild{{Name: "only", Parallel: true}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case n := <-got:
+		if n != 8 {
+			t.Fatalf("jobs %d", n)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout")
+	}
+}
+
+func TestPrepBlocksOtherWork(t *testing.T) {
+	started := make(chan string, 4)
+	release := make(chan struct{})
+	q, err := newQueue(t.TempDir(), func(job *Job, _ string, _ func(string)) error {
+		if packageKind(job.Kind) {
+			started <- job.Name
+			<-release
+			if job.dropPrep != nil {
+				job.dropPrep()
+			}
+		}
+		started <- "run:" + job.Name
+		if packageKind(job.Kind) {
+			<-release
+		}
+		return nil
+	}, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.SubmitAurBatch([]AurBuild{{Name: "pkg"}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case name := <-started:
+		if name != "pkg" {
+			t.Fatalf("started %s", name)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("package never started")
+	}
+	for _, job := range q.List() {
+		if job.Name == "pkg" && job.Jobs != 1 {
+			t.Fatalf("serial reserved %d", job.Jobs)
+		}
+	}
+	q.push(q.newJob(KindMake, "side", 1))
+	select {
+	case name := <-started:
+		t.Fatalf("started %s during prep", name)
+	case <-time.After(200 * time.Millisecond):
+	}
+	release <- struct{}{}
+	got := map[string]bool{}
+	deadline := time.After(2 * time.Second)
+	for !got["run:pkg"] || !got["run:side"] {
+		select {
+		case name := <-started:
+			got[name] = true
+		case <-deadline:
+			t.Fatalf("started %v", got)
+		}
+	}
+	release <- struct{}{}
+	waitSettled(t, q, 2)
+}
+
+func TestCommandsDoNotOverlap(t *testing.T) {
+	var mu sync.Mutex
+	var n int
+	q, err := newQueue(t.TempDir(), func(job *Job, _ string, _ func(string)) error {
+		mu.Lock()
+		n++
+		if n > 1 {
+			t.Errorf("overlap on %s", job.Name)
+		}
+		mu.Unlock()
+		time.Sleep(40 * time.Millisecond)
+		mu.Lock()
+		n--
+		mu.Unlock()
+		return nil
+	}, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.push(q.newJob(KindCommand, "a", 1))
+	q.push(q.newJob(KindCommand, "b", 1))
+	waitSettled(t, q, 2)
+}
+
+func TestPackageCompileCap(t *testing.T) {
+	var mu sync.Mutex
+	var n, max, entered int
+	release := make(chan struct{})
+	q, err := newQueue(t.TempDir(), func(job *Job, _ string, _ func(string)) error {
+		if job.dropPrep != nil {
+			job.dropPrep()
+		}
+		mu.Lock()
+		n++
+		entered++
+		if n > max {
+			max = n
+		}
+		mu.Unlock()
+		<-release
+		mu.Lock()
+		n--
+		mu.Unlock()
+		return nil
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pkgs []AurBuild
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		pkgs = append(pkgs, AurBuild{Name: name})
+	}
+	if _, err := q.SubmitAurBatch(pkgs); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		got := entered
+		mu.Unlock()
+		if got >= 4 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("entered %d", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+	mu.Lock()
+	if entered != 4 || max != 4 {
+		t.Fatalf("entered %d max %d", entered, max)
+	}
+	mu.Unlock()
+	close(release)
+	waitSettled(t, q, 5)
+}
+
+func waitSettled(t *testing.T, q *Queue, n int) {
+	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		done := 0
@@ -308,7 +537,7 @@ func TestAurDoesNotOverlap(t *testing.T) {
 				done++
 			}
 		}
-		if done == 2 {
+		if done >= n {
 			return
 		}
 		if time.Now().After(deadline) {

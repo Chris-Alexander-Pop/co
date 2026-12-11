@@ -17,7 +17,8 @@ func runCommand(job *Job, dir string, logf func(string)) error {
 		return err
 	}
 	_ = os.MkdirAll(deps.GoPath, 0o755)
-	_ = os.MkdirAll(deps.GoCache, 0o755)
+	_ = os.MkdirAll(deps.GoCacheDir(), 0o755)
+	_ = os.MkdirAll(deps.GoModCacheDir(), 0o755)
 	if err := deps.Ensure(job.Build, logf); err != nil {
 		return err
 	}

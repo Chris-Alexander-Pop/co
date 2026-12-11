@@ -11,6 +11,7 @@ import (
 
 	"github.com/Chris-Alexander-Pop/co/internal/archive"
 	"github.com/Chris-Alexander-Pop/co/internal/client"
+	"github.com/Chris-Alexander-Pop/co/internal/config"
 	"github.com/Chris-Alexander-Pop/co/internal/queue"
 	"github.com/Chris-Alexander-Pop/co/internal/ui"
 )
@@ -72,12 +73,18 @@ func cmdCommand(args []string) error {
 	if cli == nil {
 		return runArgv(wd, cmd, nil)
 	}
+	return runOnBuilder(cli, cfg, wd, cmd, "", bg)
+}
+
+// runOnBuilder uploads the tree and runs argv on the queue.
+// projectKey keeps a stable work directory so a later remote cargo build can reuse target/.
+func runOnBuilder(cli *client.Client, cfg *config.Config, wd string, argv []string, projectKey string, bg bool) error {
 	ui.Step("packing %s", filepath.Base(wd))
 	var buf bytes.Buffer
 	if err := archive.PackFilter(wd, &buf, skipHeavy); err != nil {
 		return err
 	}
-	job, err := cli.SubmitCommand(filepath.Base(wd), cfg.Jobs, cmd, buf.Bytes())
+	job, err := cli.SubmitCommandProject(filepath.Base(wd), cfg.Jobs, argv, projectKey, buf.Bytes())
 	if err != nil {
 		return err
 	}

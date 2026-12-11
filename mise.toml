@@ -1,0 +1,20 @@
+[tools]
+# Matches go.mod / deploy Dockerfile (golang:1.23).
+go = "1.23"
+
+[tasks.up]
+description = "Download modules, build co + co-queue, seed ~/.config/co if missing"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+go mod download
+go build -o co ./cmd/co
+go build -o co-queue ./cmd/co-queue
+install -m 755 scripts/ensure-wrappers "${HOME}/.local/bin/co-ensure-wrappers"
+cfg="${XDG_CONFIG_HOME:-$HOME/.config}/co/config.yaml"
+if [[ ! -f "$cfg" ]]; then
+  mkdir -p "$(dirname "$cfg")"
+  cp config.example.yaml "$cfg"
+  echo "mise up: seeded $cfg from config.example.yaml — set url/token before use"
+fi
+"""

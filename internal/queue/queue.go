@@ -1,6 +1,6 @@
 // Package queue schedules builds onto the machine's CPUs.
-// Packages that install into the image stay in order. Other builds run
-// beside each other when their thread counts fit.
+// Strategy and command jobs run beside each other when their thread counts fit.
+// AUR and makepkg compiles share leftover cores. pacman itself stays one call at a time.
 package queue
 
 import (
@@ -41,24 +41,40 @@ const (
 	// keepFinished is how many completed job directories stay on disk.
 	// Each one holds a log and any built packages, not the build tree.
 	keepFinished = 8
+
+	// maxPkgCompiles is how many AUR or makepkg jobs may compile at once.
+	maxPkgCompiles = 4
 )
 
 type Job struct {
-	ID            string    `json:"id"`
-	Kind          string    `json:"kind"`
-	Name          string    `json:"name"`
-	Jobs          int       `json:"jobs"`
-	Position      int       `json:"position,omitempty"`
-	Build         []string  `json:"build,omitempty"`
-	Pull          []string  `json:"pull,omitempty"`
-	KernelRelease string    `json:"kernelrelease,omitempty"`
-	Source        string    `json:"source,omitempty"`
-	Reused        bool      `json:"reused,omitempty"`
-	Status        string    `json:"status"`
-	Error         string    `json:"error,omitempty"`
-	Created       time.Time `json:"created"`
-	Started       time.Time `json:"started,omitempty"`
-	Finished      time.Time `json:"finished,omitempty"`
+	ID            string   `json:"id"`
+	Kind          string   `json:"kind"`
+	Name          string   `json:"name"`
+	Jobs          int      `json:"jobs"`
+	Position      int      `json:"position,omitempty"`
+	Build         []string `json:"build,omitempty"`
+	Pull          []string `json:"pull,omitempty"`
+	KernelRelease string   `json:"kernelrelease,omitempty"`
+	Source        string   `json:"source,omitempty"`
+	// ProjectKey selects the stable work directory for a remote cargo or go build.
+	// Empty means the job tree is deleted with the job, which is every build except those.
+	ProjectKey string `json:"project_key,omitempty"`
+	// Flex means Jobs is assigned when the job is admitted, not when it is submitted.
+	// Parallel flex packages split the cores left after serial ones. A serial flex package reserves one core.
+	Flex     bool   `json:"flex,omitempty"`
+	Parallel bool   `json:"parallel,omitempty"`
+	Reused   bool   `json:"reused,omitempty"`
+	Status   string `json:"status"`
+	// prepHeld is set while this package job is inside clone or dependency install.
+	prepHeld bool
+	// dropPrep ends the prep phase so other jobs can be admitted. Set by execute.
+	dropPrep func()
+	// syncRepos runs pacman -Syu once per quiet period. Set by execute.
+	syncRepos func(logf func(string)) error
+	Error     string    `json:"error,omitempty"`
+	Created   time.Time `json:"created"`
+	Started   time.Time `json:"started,omitempty"`
+	Finished  time.Time `json:"finished,omitempty"`
 }
 
 // Runner builds one job. dir is the unpacked tree, empty for an AUR clone the runner creates.
@@ -77,13 +93,16 @@ type Queue struct {
 	runner Runner
 	cpus   int
 
-	mu      sync.Mutex
-	order   []string
-	jobs    map[string]*Job
-	wait    chan struct{}
-	seq     atomic.Uint64
-	busy    int
-	holding bool
+	mu         sync.Mutex
+	order      []string
+	jobs       map[string]*Job
+	wait       chan struct{}
+	seq        atomic.Uint64
+	busy       int
+	holding    bool
+	prep       int
+	pkgRunning int
+	repoSynced bool
 }
 
 func New(root string, runner Runner) (*Queue, error) {
@@ -142,58 +161,43 @@ func (q *Queue) Host() HostInfo {
 
 func (q *Queue) loop() {
 	for {
-		if !q.startNext() {
+		if !q.startReady() {
 			<-q.wait
 		}
 	}
 }
 
-func (q *Queue) startNext() bool {
+// startReady admits every job that fits in one step, then starts them.
+// Package jobs in that step are marked running before any of them reaches pacman.
+func (q *Queue) startReady() bool {
 	q.mu.Lock()
-	id := q.takeNext()
-	if id == "" {
-		q.mu.Unlock()
+	jobs := q.admit()
+	q.mu.Unlock()
+	if len(jobs) == 0 {
 		return false
 	}
-	job := q.jobs[id]
-	job.Status = StatusRunning
-	job.Started = time.Now()
-	q.busy += job.Jobs
-	if exclusive(job.Kind) {
-		q.holding = true
+	for _, job := range jobs {
+		go q.execute(job)
 	}
-	q.mu.Unlock()
-	go q.execute(job)
 	return true
 }
 
-// takeNext pulls the oldest job that fits. It will not step past a job
-// that is waiting for cores or for the package install lock.
-func (q *Queue) takeNext() string {
-	if len(q.order) == 0 {
-		return ""
-	}
-	id := q.order[0]
-	job := q.jobs[id]
-	if job == nil {
-		q.order = q.order[1:]
-		return q.takeNext()
-	}
-	if q.busy > 0 && q.busy+job.Jobs > q.cpus {
-		return ""
-	}
-	if exclusive(job.Kind) && q.holding {
-		return ""
-	}
-	q.order = q.order[1:]
-	return id
+// exclusive is a command job. Two of those share one cargo home, so they do not overlap.
+// AUR and makepkg compiles are not exclusive. Their pacman calls take deps.WithPacman instead.
+func exclusive(kind string) bool {
+	return kind == KindCommand
 }
 
-func exclusive(kind string) bool {
-	return kind == KindAur || kind == KindMakepkg || kind == KindCommand
+func packageKind(kind string) bool {
+	return kind == KindAur || kind == KindMakepkg
 }
 
 func (q *Queue) execute(job *Job) {
+	if packageKind(job.Kind) {
+		job.syncRepos = q.ensureRepos
+		job.dropPrep = func() { q.releasePrep(job) }
+		defer q.releasePrep(job)
+	}
 	dir := filepath.Join(q.root, job.ID, "src")
 	logPath := filepath.Join(q.root, job.ID, "log")
 	logf := func(line string) {
@@ -203,6 +207,15 @@ func (q *Queue) execute(job *Job) {
 		}
 		fmt.Fprintln(f, line)
 		f.Close()
+	}
+	if job.ProjectKey != "" {
+		work, unlock, err := q.prepareStable(job)
+		if err != nil {
+			q.finishJob(job, logf, "", err)
+			return
+		}
+		defer unlock()
+		dir = work
 	}
 	err := q.runner(job, dir, logf)
 	var release string
@@ -215,10 +228,15 @@ func (q *Queue) execute(job *Job) {
 		}
 	}
 	if err == nil && job.Kind == KindCommand {
-		if perr := q.stageCommandOutputs(job); perr != nil {
+		if perr := q.stageCommandOutputs(job, dir); perr != nil {
 			err = perr
 		}
 	}
+	q.finishJob(job, logf, release, err)
+}
+
+// finishJob records the result and deletes the uploaded tree. A stable work directory is left in place.
+func (q *Queue) finishJob(job *Job, logf func(string), release string, err error) {
 	if cerr := q.releaseWork(job.ID); cerr != nil {
 		logf("cleanup: " + cerr.Error())
 	}
@@ -231,6 +249,20 @@ func (q *Queue) execute(job *Job) {
 	}
 	if exclusive(job.Kind) {
 		q.holding = false
+	}
+	if job.prepHeld {
+		job.prepHeld = false
+		if q.prep > 0 {
+			q.prep--
+		}
+	}
+	if packageKind(job.Kind) {
+		if q.pkgRunning > 0 {
+			q.pkgRunning--
+		}
+		if q.pkgRunning == 0 {
+			q.repoSynced = false
+		}
 	}
 	if err != nil {
 		job.Status = StatusFailed
@@ -253,6 +285,8 @@ func (q *Queue) wake() {
 
 // SubmitAur enqueues a package the runner will clone from the AUR.
 // A package that is already queued or running is returned as-is.
+// The job reserves every core, which is the single-package path tests and
+// older callers use. A wave of packages uses SubmitAurBatch.
 func (q *Queue) SubmitAur(name string) *Job {
 	job := q.newJob(KindAur, name, 0)
 	if existing := q.claim(job); existing != nil {
@@ -260,6 +294,55 @@ func (q *Queue) SubmitAur(name string) *Job {
 	}
 	q.release(job)
 	return job
+}
+
+// AurBuild is one package in a wave. Parallel is false when the PKGBUILD
+// build function does not run a parallel build system.
+type AurBuild struct {
+	Name     string `json:"name"`
+	Parallel bool   `json:"parallel"`
+}
+
+// SubmitAurBatch enqueues every package before the scheduler is woken,
+// so the cores are split across the wave instead of the first package taking all of them.
+// A name that is already queued or running is returned with Reused set.
+func (q *Queue) SubmitAurBatch(pkgs []AurBuild) ([]*Job, error) {
+	if len(pkgs) == 0 {
+		return nil, fmt.Errorf("no packages")
+	}
+	for _, p := range pkgs {
+		if p.Name == "" || strings.Contains(p.Name, "/") {
+			return nil, fmt.Errorf("bad package name")
+		}
+	}
+	q.mu.Lock()
+	var out []*Job
+	var created []*Job
+	for _, p := range pkgs {
+		job := q.newJob(KindAur, p.Name, 0)
+		job.Flex = true
+		job.Parallel = p.Parallel
+		job.Jobs = 0
+		if existing := q.findSame(job); existing != nil {
+			cp := *existing
+			cp.Reused = true
+			out = append(out, &cp)
+			continue
+		}
+		q.jobs[job.ID] = job
+		q.order = append(q.order, job.ID)
+		created = append(created, job)
+		cp := *job
+		out = append(out, &cp)
+	}
+	q.mu.Unlock()
+	for _, job := range created {
+		_ = os.MkdirAll(filepath.Join(q.root, job.ID), 0o755)
+	}
+	if len(created) > 0 {
+		q.wake()
+	}
+	return out, nil
 }
 
 // SubmitTree unpacks the archive, then enqueues the job so the worker cannot start early.
@@ -292,11 +375,21 @@ func (q *Queue) SubmitStrategy(name string, jobs int, build, pull []string, tarG
 // SubmitCommand unpacks the tree and runs argv on the builder.
 // The same tree and argv returns the job already queued, running, or finished.
 func (q *Queue) SubmitCommand(name string, jobs int, argv []string, tarGz []byte) (*Job, error) {
+	return q.SubmitCommandProject(name, jobs, argv, "", tarGz)
+}
+
+// SubmitCommandProject is SubmitCommand with a stable work directory.
+// An empty projectKey keeps the old behavior: the tree is deleted when the job finishes.
+func (q *Queue) SubmitCommandProject(name string, jobs int, argv []string, projectKey string, tarGz []byte) (*Job, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return nil, fmt.Errorf("no command")
 	}
+	if projectKey != "" && !validProjectKey(projectKey) {
+		return nil, fmt.Errorf("bad project key")
+	}
 	job := q.newJob(KindCommand, name, jobs)
 	job.Build = append([]string(nil), argv...)
+	job.ProjectKey = projectKey
 	return q.submitArchive(job, tarGz)
 }
 
@@ -365,7 +458,7 @@ func (q *Queue) findSame(job *Job) *Job {
 }
 
 func sameWork(cur, job *Job) bool {
-	if cur.Kind != job.Kind || cur.Name != job.Name {
+	if cur.Kind != job.Kind || cur.Name != job.Name || cur.ProjectKey != job.ProjectKey {
 		return false
 	}
 	if cur.Kind == KindAur {
@@ -633,9 +726,9 @@ func DefaultRunner(job *Job, dir string, logf func(string)) error {
 		if err := runLogged(cmd, logf); err != nil {
 			return fmt.Errorf("clone %s: %w", job.Name, err)
 		}
-		return runMakepkg(dir, logf, job.Jobs)
+		return runMakepkg(job, dir, logf)
 	case KindMakepkg:
-		return runMakepkg(dir, logf, job.Jobs)
+		return runMakepkg(job, dir, logf)
 	case KindMake:
 		cmd := exec.Command("make", fmt.Sprintf("-j%d", job.Jobs))
 		cmd.Dir = dir
@@ -670,7 +763,8 @@ func buildEnv(jobs int) []string {
 		"RUSTUP_HOME":                deps.RustupHome,
 		"CARGO_HOME":                 deps.CargoHome,
 		"GOPATH":                     deps.GoPath,
-		"GOCACHE":                    deps.GoCache,
+		"GOCACHE":                    deps.GoCacheDir(),
+		"GOMODCACHE":                 deps.GoModCacheDir(),
 		"CO_JOBS":                    n,
 		"MAKEFLAGS":                  "-j" + n,
 		"NINJAFLAGS":                 "-j" + n,
@@ -681,21 +775,36 @@ func buildEnv(jobs int) []string {
 	})
 }
 
-func runMakepkg(dir string, logf func(string), jobs int) error {
+func runMakepkg(job *Job, dir string, logf func(string)) error {
 	// --syncdeps installs against whatever is already in the container.
 	// Refreshing the database alone pulls a new library out from under a
 	// package that still requires the old soname, and skipping the refresh
-	// 404s on files the mirrors have replaced. Upgrade first.
-	if err := syncRepos(logf); err != nil {
-		return fmt.Errorf("pacman -Syu: %w", err)
-	}
-	n := fmt.Sprintf("%d", jobs)
+	// 404s on files the mirrors have replaced. Upgrade first, once per quiet period.
+	n := fmt.Sprintf("%d", job.Jobs)
+	env := "export CO_JOBS=" + n + " MAKEFLAGS=-j" + n + " NINJAFLAGS=-j" + n + " CMAKE_BUILD_PARALLEL_LEVEL=" + n + " CCACHE_DIR=/var/cache/ccache CCACHE_MAXSIZE=20G; "
 	_ = exec.Command("chown", "-R", "builder:builder", dir).Run()
+	prepErr := deps.WithPacman(func() error {
+		if job.syncRepos != nil {
+			if err := job.syncRepos(logf); err != nil {
+				return fmt.Errorf("pacman -Syu: %w", err)
+			}
+		} else if err := syncRepos(logf); err != nil {
+			return fmt.Errorf("pacman -Syu: %w", err)
+		}
+		cmd := exec.Command("su", "-s", "/bin/bash", "builder", "-c", env+"makepkg -f --noconfirm --syncdeps --nobuild")
+		cmd.Dir = dir
+		return runLogged(cmd, logf)
+	})
+	if job.dropPrep != nil {
+		job.dropPrep()
+	}
+	if prepErr != nil {
+		return prepErr
+	}
 	// makepkg does not install without -i; a missing runtime dep must not throw away a finished package.
 	// The client pulls the file and installs it. pacman -U here is only so the
 	// next package on this builder can depend on it.
-	cmd := exec.Command("su", "-s", "/bin/bash", "builder", "-c",
-		"export CO_JOBS="+n+" MAKEFLAGS=-j"+n+" NINJAFLAGS=-j"+n+" CMAKE_BUILD_PARALLEL_LEVEL="+n+" CCACHE_DIR=/var/cache/ccache CCACHE_MAXSIZE=20G; makepkg -f --noconfirm --syncdeps")
+	cmd := exec.Command("su", "-s", "/bin/bash", "builder", "-c", env+"makepkg -f --noconfirm --noextract --noprepare --holdver")
 	cmd.Dir = dir
 	buildErr := runLogged(cmd, logf)
 	pkgs, err := Packages(dir)
@@ -705,13 +814,15 @@ func runMakepkg(dir string, logf func(string), jobs int) error {
 	if err := builtEnough(buildErr, pkgs); err != nil {
 		return err
 	}
-	args := append([]string{"-U", "--noconfirm"}, pkgs...)
-	install := exec.Command("pacman", args...)
-	install.Dir = dir
-	if ierr := runLogged(install, logf); ierr != nil {
-		logf("builder install failed: " + ierr.Error())
-	}
-	return nil
+	return deps.WithPacman(func() error {
+		args := append([]string{"-U", "--noconfirm"}, pkgs...)
+		install := exec.Command("pacman", args...)
+		install.Dir = dir
+		if ierr := runLogged(install, logf); ierr != nil {
+			logf("builder install failed: " + ierr.Error())
+		}
+		return nil
+	})
 }
 
 // builtEnough keeps a finished package file even when makepkg's own install step failed.

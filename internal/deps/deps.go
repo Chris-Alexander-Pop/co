@@ -16,11 +16,69 @@ const (
 	RustupHome = "/opt/rustup"
 	// CargoHome is the cargo bin directory and registry.
 	CargoHome = "/opt/cargo"
-	// GoPath is the persistent Go workspace on the builder.
+	// GoPath is where `go install` writes binaries. It is not the module cache.
 	GoPath = "/var/cache/co/go"
-	// GoCache is the persistent Go build cache.
-	GoCache = "/var/cache/co/gocache"
+	// GoCache is the shared Go build cache. Laptop stage sync and remote builds use it.
+	GoCache = "/var/cache/co/snapshots/go/cache"
+	// GoModCache is the shared module download cache.
+	GoModCache = "/var/cache/co/snapshots/go/mod"
+	// SnapshotRootDefault holds laptop target snapshots, the shared Go caches, and lock files.
+	SnapshotRootDefault = "/var/cache/co/snapshots"
+	// WorkRootDefault is the stable tree remote cargo compiles in. Its target stays here.
+	WorkRootDefault = "/var/cache/co/work"
 )
+
+// SnapshotRoot is the snapshot tree. CO_SNAPSHOT_ROOT overrides it in tests.
+func SnapshotRoot() string {
+	if v := os.Getenv("CO_SNAPSHOT_ROOT"); v != "" {
+		return v
+	}
+	return SnapshotRootDefault
+}
+
+// WorkRoot is the stable remote work tree. CO_WORK_ROOT overrides it in tests.
+func WorkRoot() string {
+	if v := os.Getenv("CO_WORK_ROOT"); v != "" {
+		return v
+	}
+	return WorkRootDefault
+}
+
+// GoCacheDir is the Go build cache for this process. Tests point it at a temp snapshot root.
+func GoCacheDir() string {
+	if os.Getenv("CO_SNAPSHOT_ROOT") != "" {
+		return filepath.Join(SnapshotRoot(), "go", "cache")
+	}
+	return GoCache
+}
+
+// GoModCacheDir is the module cache for this process.
+func GoModCacheDir() string {
+	if os.Getenv("CO_SNAPSHOT_ROOT") != "" {
+		return filepath.Join(SnapshotRoot(), "go", "mod")
+	}
+	return GoModCache
+}
+
+// LockFile is the flock file for a named snapshot. The client passes the container path.
+func LockFile(name string) string {
+	return filepath.Join(SnapshotRootDefault, "locks", name)
+}
+
+// ServerLockFile is the same lock, under SnapshotRoot so tests do not touch the real volume.
+func ServerLockFile(name string) string {
+	return filepath.Join(SnapshotRoot(), "locks", name)
+}
+
+// TargetSnap is the container directory for one laptop target snapshot.
+func TargetSnap(tag string) string {
+	return filepath.Join(SnapshotRootDefault, "target", tag)
+}
+
+// TargetTagFile sits next to that directory and records which machine produced it.
+func TargetTagFile(tag string) string {
+	return filepath.Join(SnapshotRootDefault, "target", tag+".tag")
+}
 
 // CargoBin is where cargo install writes binaries.
 func CargoBin() string {
@@ -200,15 +258,24 @@ func MissingPackages(log string) []string {
 
 var pacmanMu sync.Mutex
 
+// WithPacman runs fn while holding the builder's pacman lock.
+// makepkg prep, pacman -U, and Install all take it so two package jobs
+// cannot write the database at the same time. The compile itself stays outside.
+func WithPacman(fn func() error) error {
+	pacmanMu.Lock()
+	defer pacmanMu.Unlock()
+	return fn()
+}
+
 // Install asks pacman for pkgs. Concurrent callers wait, because pacman
 // locks the database.
 func Install(pkgs []string, logf func(string)) error {
 	if len(pkgs) == 0 {
 		return nil
 	}
-	pacmanMu.Lock()
-	defer pacmanMu.Unlock()
-	return run(pacmanArgs(pkgs), logf)
+	return WithPacman(func() error {
+		return run(pacmanArgs(pkgs), logf)
+	})
 }
 
 func pacmanArgs(pkgs []string) []string {

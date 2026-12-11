@@ -32,6 +32,59 @@ func newSession(cpusHint int) *session {
 	}
 }
 
+// followAny returns the first watched job that succeeded or failed.
+// The board still shows every job on the builder. Other watched jobs keep running.
+func followAny(cli *client.Client, ids map[string]bool) (*queue.Job, error) {
+	s := newSession(cpuHint())
+	var painted int
+	var last string
+	for {
+		block, jobs, err := s.render(cli)
+		if err != nil {
+			return nil, err
+		}
+		if ui.Enabled {
+			painted = ui.Paint(os.Stdout, painted, block)
+		} else if block != last {
+			fmt.Print(block)
+			last = block
+		}
+		var hit *queue.Job
+		alive := false
+		for i := range jobs {
+			if !ids[jobs[i].ID] {
+				continue
+			}
+			switch jobs[i].Status {
+			case queue.StatusSucceeded, queue.StatusFailed:
+				if hit == nil {
+					cp := jobs[i]
+					hit = &cp
+				}
+			default:
+				alive = true
+			}
+		}
+		if hit != nil {
+			if hit.Status == queue.StatusFailed {
+				if tail := logTail(s.have[hit.ID], 12); strings.TrimSpace(tail) != "" {
+					fmt.Fprintln(os.Stderr)
+					fmt.Fprintln(os.Stderr, tail)
+				}
+				if hit.Error != "" {
+					return hit, fmt.Errorf("%s", hit.Error)
+				}
+				return hit, fmt.Errorf("job %s failed", hit.ID)
+			}
+			return hit, nil
+		}
+		if !alive {
+			return nil, fmt.Errorf("watched jobs are gone")
+		}
+		time.Sleep(time.Second)
+	}
+}
+
 func follow(cli *client.Client, id string) (*queue.Job, error) {
 	s := newSession(cpuHint())
 	var painted int

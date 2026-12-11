@@ -21,6 +21,13 @@ func DepName(spec string) string {
 // gcc14-libs, gcc14, and gcc14-fortran share the gcc14 repo. A name the RPC
 // does not know is cloned under its own name.
 func Bases(names []string, info map[string]Pkg) []string {
+	bases, _ := BaseGraph(names, info)
+	return bases
+}
+
+// BaseGraph returns package bases in dependency order and the edges between them.
+// An edge exists only when both bases are in the set being installed.
+func BaseGraph(names []string, info map[string]Pkg) ([]string, map[string][]string) {
 	seen := map[string]struct{}{}
 	members := map[string][]string{}
 	var bases []string
@@ -50,7 +57,66 @@ func Bases(names []string, info map[string]Pkg) []string {
 		}
 		deps[b] = d
 	}
-	return Order(bases, deps)
+	return Order(bases, deps), deps
+}
+
+// Ready returns bases whose dependencies in the set are all in done.
+// done means that base has been installed on this machine. A base already in
+// done is not returned. Order follows order, which is the dependency order.
+func Ready(order []string, deps map[string][]string, done map[string]bool) []string {
+	inSet := map[string]bool{}
+	for _, n := range order {
+		inSet[n] = true
+	}
+	var out []string
+	for _, n := range order {
+		if done[n] {
+			continue
+		}
+		ok := true
+		for _, spec := range deps[n] {
+			d := DepName(spec)
+			if d == n || !inSet[d] {
+				continue
+			}
+			if !done[d] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// Downstream returns bases that depend on root, directly or further down.
+// root itself is not included.
+func Downstream(root string, deps map[string][]string) []string {
+	kids := map[string][]string{}
+	for name, specs := range deps {
+		for _, spec := range specs {
+			d := DepName(spec)
+			kids[d] = append(kids[d], name)
+		}
+	}
+	seen := map[string]bool{root: true}
+	var stack []string
+	stack = append(stack, kids[root]...)
+	var out []string
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+		stack = append(stack, kids[n]...)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // WithDeps adds AUR packages that names depend on. lookup is the AUR RPC.

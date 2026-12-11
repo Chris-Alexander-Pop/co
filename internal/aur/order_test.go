@@ -5,6 +5,34 @@ import (
 	"testing"
 )
 
+func TestReadySkipsDependents(t *testing.T) {
+	order := []string{"libudev0-shim", "openlinkhub"}
+	deps := map[string][]string{"openlinkhub": {"libudev0-shim"}}
+	got := Ready(order, deps, nil)
+	want := []string{"libudev0-shim"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("first wave %v", got)
+	}
+	got = Ready(order, deps, map[string]bool{"libudev0-shim": true})
+	want = []string{"openlinkhub"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("second wave %v", got)
+	}
+}
+
+func TestDownstream(t *testing.T) {
+	deps := map[string][]string{
+		"mid":  {"root"},
+		"leaf": {"mid"},
+		"side": {"other"},
+	}
+	got := Downstream("root", deps)
+	want := []string{"leaf", "mid"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v", got)
+	}
+}
+
 func TestDepName(t *testing.T) {
 	if DepName("hyprlang>=0.6") != "hyprlang" {
 		t.Fatal(DepName("hyprlang>=0.6"))

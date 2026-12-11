@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Chris-Alexander-Pop/co/internal/archive"
+	"github.com/Chris-Alexander-Pop/co/internal/queue"
 )
 
 func TestCacheUpload(t *testing.T) {
@@ -85,6 +86,31 @@ func TestCacheUploadUnauthorized(t *testing.T) {
 	s.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status %d", rec.Code)
+	}
+}
+
+func TestAurBatch(t *testing.T) {
+	q, err := queue.New(t.TempDir(), func(job *queue.Job, _ string, _ func(string)) error {
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Q: q, Token: "tok"}
+	req := httptest.NewRequest(http.MethodPost, "/v1/jobs/aur-batch", bytes.NewReader([]byte(`{"packages":[{"name":"alpha","parallel":false},{"name":"beta","parallel":true}]}`)))
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	var jobs []queue.Job
+	if err := json.NewDecoder(rec.Body).Decode(&jobs); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 2 || jobs[0].Name != "alpha" || jobs[0].Kind != queue.KindAur || !jobs[1].Parallel || jobs[1].Name != "beta" {
+		t.Fatalf("%+v", jobs)
 	}
 }
 

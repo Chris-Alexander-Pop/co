@@ -11,32 +11,103 @@ import (
 
 	"github.com/Chris-Alexander-Pop/co/internal/aur"
 	"github.com/Chris-Alexander-Pop/co/internal/client"
+	"github.com/Chris-Alexander-Pop/co/internal/config"
 	"github.com/Chris-Alexander-Pop/co/internal/queue"
 	"github.com/Chris-Alexander-Pop/co/internal/ui"
 )
 
 func cmdAur(args []string) error {
-	if len(args) == 0 || args[0] != "upgrade" {
-		return fmt.Errorf("usage: co aur upgrade [--fallback local|cancel]")
+	if len(args) == 0 {
+		return aurUsage()
 	}
-	modeFlag, rest, err := flagFallback(args[1:])
+	switch args[0] {
+	case "upgrade":
+		return cmdAurUpgrade(args[1:])
+	case "install":
+		cfg, err := load()
+		if err != nil {
+			return err
+		}
+		return cmdAurInstall(cfg, args[1:])
+	default:
+		return aurUsage()
+	}
+}
+
+func aurUsage() error {
+	return fmt.Errorf("usage: co aur upgrade|install [--mode local|compile|cache] [--fallback local|cancel] [--ignore pkg,...] [pkg...]")
+}
+
+func cmdAurUpgrade(args []string) error {
+	opt, err := parseAurFlags(args)
 	if err != nil {
 		return err
 	}
-	if len(rest) != 0 {
-		return fmt.Errorf("unknown flag %q", rest[0])
+	if len(opt.Rest) != 0 {
+		return fmt.Errorf("unknown flag %q", opt.Rest[0])
 	}
 	cfg, err := load()
 	if err != nil {
 		return err
 	}
-	_, cli, err := reach(cfg, modeFlag)
+	mode, err := resolvePkgMode(opt.Mode, cfg.PkgMode)
+	if err != nil {
+		return err
+	}
+	switch mode {
+	case modeLocal:
+		ui.Step("yay -Sua")
+		return runLocal("yay", nil, aurYayArgs("-Sua", opt.Ignore)...)
+	case modeCache:
+		ui.Step("cache offload")
+		return aurCacheYay(cfg, opt.Fallback, aurYayArgs("-Sua", opt.Ignore)...)
+	default:
+		return aurCompileUpgrade(cfg, opt)
+	}
+}
+
+func cmdAurInstall(cfg *config.Config, args []string) error {
+	opt, err := parseAurFlags(args)
+	if err != nil {
+		return err
+	}
+	if len(opt.Rest) == 0 {
+		return fmt.Errorf("usage: co aur install [--mode local|compile|cache] pkg...")
+	}
+	for _, n := range opt.Rest {
+		if strings.HasPrefix(n, "-") {
+			return fmt.Errorf("unknown flag %q", n)
+		}
+	}
+	names := dropIgnoredNames(opt.Rest, opt.Ignore)
+	if len(names) == 0 {
+		ui.Success("no AUR packages")
+		return nil
+	}
+	mode, err := resolvePkgMode(opt.Mode, cfg.PkgMode)
+	if err != nil {
+		return err
+	}
+	switch mode {
+	case modeLocal:
+		ui.Step("yay -S %s", strings.Join(names, " "))
+		return runLocal("yay", nil, append([]string{"-S", "--noconfirm"}, names...)...)
+	case modeCache:
+		ui.Step("cache offload")
+		return aurCacheYay(cfg, opt.Fallback, append([]string{"-S", "--noconfirm"}, names...)...)
+	default:
+		return aurCompileInstall(cfg, opt.Fallback, names)
+	}
+}
+
+func aurCompileUpgrade(cfg *config.Config, opt aurOpts) error {
+	_, cli, err := reach(cfg, opt.Fallback)
 	if err != nil {
 		return err
 	}
 	if cli == nil {
 		ui.Step("yay -Sua")
-		return runLocal("yay", nil, "-Sua", "--noconfirm")
+		return runLocal("yay", nil, aurYayArgs("-Sua", opt.Ignore)...)
 	}
 	out, err := exec.Command("yay", "-Qua").Output()
 	if err != nil && len(out) == 0 {
@@ -46,7 +117,7 @@ func cmdAur(args []string) error {
 		}
 		return fmt.Errorf("yay -Qua: %w", err)
 	}
-	upgrades := aur.ParseUpgrades(string(out))
+	upgrades := dropIgnored(aur.ParseUpgrades(string(out)), opt.Ignore)
 	if len(upgrades) == 0 {
 		ui.Success("no AUR upgrades")
 		return nil
@@ -57,43 +128,7 @@ func cmdAur(args []string) error {
 		names[i] = u.Name
 		versions[u.Name] = u.New
 	}
-	info, err := aur.Info(names)
-	if err != nil {
-		return err
-	}
-	names, info, err = aur.WithDeps(names, info, aur.Info, repoSatisfies)
-	if err != nil {
-		return err
-	}
-	order := aur.Bases(names, info)
-	ui.Step("queue %s", fmt.Sprint(order))
-	dir, err := os.MkdirTemp("", "co-aur-")
-	if err != nil {
-		return err
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			os.RemoveAll(dir)
-		}
-	}()
-	tried := map[string]bool{}
-	var stopped error
-	for _, base := range order {
-		if tried[base] {
-			continue
-		}
-		if err := buildInstall(cli, base, versions[base], dir, tried); err != nil {
-			if askSkipFailed(base, err) {
-				continue
-			}
-			cleanup = false
-			ui.Info("packages left in %s", dir)
-			stopped = err
-			break
-		}
-	}
-	return stopped
+	return queueInstall(cli, names, versions)
 }
 
 // buildInstall pulls the package base, installs it here, then returns.
@@ -267,4 +302,113 @@ func pacmanQuiet(args ...string) bool {
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	return cmd.Run() == nil
+}
+
+func aurCompileInstall(cfg *config.Config, fallback string, names []string) error {
+	info, err := aur.Info(names)
+	if err != nil {
+		ui.Info("aur lookup failed: %s", err)
+		return runLocal("yay", nil, append([]string{"-S"}, names...)...)
+	}
+	var repoPkgs, aurPkgs []string
+	for _, n := range names {
+		if _, ok := info[n]; ok {
+			aurPkgs = append(aurPkgs, n)
+		} else {
+			repoPkgs = append(repoPkgs, n)
+		}
+	}
+	if len(repoPkgs) > 0 {
+		ui.Step("repo install %s", strings.Join(repoPkgs, " "))
+		// yay asks for sudo. pacman -S as this user cannot.
+		args := append([]string{"-S", "--needed"}, repoPkgs...)
+		if len(aurPkgs) > 0 {
+			args = append(args, "--repo", "--noconfirm")
+		}
+		if err := runLocal("yay", nil, args...); err != nil {
+			return err
+		}
+	}
+	if len(aurPkgs) == 0 {
+		return nil
+	}
+	_, cli, err := reach(cfg, fallback)
+	if err != nil {
+		return err
+	}
+	if cli == nil {
+		ui.Step("yay -S %s", strings.Join(aurPkgs, " "))
+		return runLocal("yay", nil, append([]string{"-S", "--noconfirm"}, aurPkgs...)...)
+	}
+	return queueInstall(cli, aurPkgs, map[string]string{})
+}
+
+func aurYayArgs(op string, ignore []string) []string {
+	args := []string{op, "--noconfirm"}
+	for _, name := range ignore {
+		args = append(args, "--ignore", name)
+	}
+	return args
+}
+
+func dropIgnored(upgrades []aur.Upgrade, ignore []string) []aur.Upgrade {
+	if len(ignore) == 0 {
+		return upgrades
+	}
+	skip := map[string]bool{}
+	for _, name := range ignore {
+		skip[name] = true
+	}
+	var out []aur.Upgrade
+	for _, u := range upgrades {
+		if skip[u.Name] {
+			ui.Info("skip %s", u.Name)
+			continue
+		}
+		out = append(out, u)
+	}
+	return out
+}
+
+func dropIgnoredNames(names, ignore []string) []string {
+	if len(ignore) == 0 {
+		return names
+	}
+	skip := map[string]bool{}
+	for _, name := range ignore {
+		skip[name] = true
+	}
+	var out []string
+	for _, name := range names {
+		if skip[name] {
+			ui.Info("skip %s", name)
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
+// aurCacheYay builds on this machine with an isolated ccache, uploads it, then deletes the seed.
+// A down queue uses the same fallback as compilation offload: local skips the upload, cancel fails.
+func aurCacheYay(cfg *config.Config, fallback string, yayArgs ...string) error {
+	_, cli, err := reach(cfg, fallback)
+	if err != nil {
+		return err
+	}
+	if cli == nil {
+		return runLocal("yay", nil, yayArgs...)
+	}
+	dirs, env, err := prepareSeed()
+	if err != nil {
+		return err
+	}
+	ui.Info("building on this machine, then uploading the cache")
+	if err := runLocal("yay", env, yayArgs...); err != nil {
+		return err
+	}
+	if err := uploadSeed(cli, dirs); err != nil {
+		return err
+	}
+	return pruneSeed(dirs)
 }

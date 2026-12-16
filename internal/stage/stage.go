@@ -15,16 +15,16 @@ import (
 const (
 	// Pass runs the real binary and does not touch a cache.
 	Pass = "pass"
-	// Local compiles here and leaves the cache on disk.
+	// Local compiles here, does not upload a cache, and deletes the local copy afterwards.
 	Local = "local"
-	// Stage pulls the cache down, compiles here, pushes it back, and deletes the local copy.
-	Stage = "stage"
-	// Remote compiles on the builder. A target directory made there stays there.
-	Remote = "remote"
+	// Cache pulls the cache down, compiles here, pushes it back, and deletes the local copy.
+	Cache = "cache"
+	// Cloud compiles on the builder. A target directory made there stays there.
+	Cloud = "cloud"
 )
 
-// Decide picks pass, local, stage, or remote.
-// envMode (CO_MODE) overrides the configured mode and the check mode.
+// Decide picks pass, local, cache, or cloud.
+// envMode (CO, or CO_MODE) overrides the configured mode and the check mode.
 // metadata, fmt, tree, and go env stay pass even then: they do not use the cache.
 func Decide(tool string, args []string, mode, check, envMode string) (string, error) {
 	if tool != "cargo" && tool != "go" {
@@ -35,31 +35,33 @@ func Decide(tool string, args []string, mode, check, envMode string) (string, er
 		return Pass, nil
 	}
 	if envMode != "" {
-		if err := Valid(envMode); err != nil {
-			return "", err
-		}
-		return envMode, nil
+		return Canonical(envMode)
 	}
 	if tool == "cargo" && sub == "check" {
-		if err := Valid(check); err != nil {
-			return "", err
-		}
-		return check, nil
+		return Canonical(check)
 	}
-	if err := Valid(mode); err != nil {
-		return "", err
-	}
-	return mode, nil
+	return Canonical(mode)
 }
 
-// Valid reports whether mode is one of the three cache modes.
-func Valid(mode string) error {
+// Canonical maps a config or CO value onto local, cache, or cloud.
+// stage is cache and remote is cloud, so an older config still loads.
+func Canonical(mode string) (string, error) {
 	switch mode {
-	case Local, Stage, Remote:
-		return nil
+	case Local:
+		return Local, nil
+	case Cache, "stage":
+		return Cache, nil
+	case Cloud, "remote":
+		return Cloud, nil
 	default:
-		return fmt.Errorf("mode must be stage, remote, or local, got %q", mode)
+		return "", fmt.Errorf("mode must be local, cloud, or cache, got %q", mode)
 	}
+}
+
+// Valid reports whether mode is one of the three compile modes, including the old names.
+func Valid(mode string) error {
+	_, err := Canonical(mode)
+	return err
 }
 
 // ProjectKey identifies a laptop project directory on the builder.

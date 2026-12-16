@@ -26,7 +26,7 @@ func cmdExec(args []string) error {
 	if err != nil {
 		return err
 	}
-	action, err := stage.Decide(tool, toolArgs, cfg.Mode, cfg.Check, os.Getenv("CO_MODE"))
+	action, err := stage.Decide(tool, toolArgs, cfg.Mode, cfg.Check, execMode())
 	if err != nil {
 		return err
 	}
@@ -39,15 +39,27 @@ func cmdExec(args []string) error {
 		return err
 	}
 	switch action {
-	case stage.Pass, stage.Local:
+	case stage.Pass:
 		return runReal(abs, tool, toolArgs)
-	case stage.Remote:
+	case stage.Local:
+		err := runReal(abs, tool, toolArgs)
+		return errors.Join(err, discardCaches(abs, tool))
+	case stage.Cloud:
 		return runRemote(cfg, abs, tool, toolArgs)
-	case stage.Stage:
+	case stage.Cache:
 		return runStaged(cfg, abs, tool, toolArgs)
 	default:
 		return fmt.Errorf("unknown mode %q", action)
 	}
+}
+
+// execMode is CO, then CO_MODE. CO=local compiles here and deletes the cache.
+// CO=cache syncs it. CO=cloud, and an empty value, use the config.
+func execMode() string {
+	if v := os.Getenv("CO"); v != "" {
+		return v
+	}
+	return os.Getenv("CO_MODE")
 }
 
 func runReal(wd, tool string, args []string) error {
@@ -198,6 +210,32 @@ func pullCaches(syncer stage.Rsync, wd, tool string, skipTarget *bool) error {
 		return pullGo(syncer)
 	default:
 		return fmt.Errorf("no cache for %s", tool)
+	}
+}
+
+// discardCaches removes the local compile cache after CO=local. Nothing is uploaded.
+func discardCaches(wd, tool string) error {
+	switch tool {
+	case "cargo":
+		home, err := cargoHome()
+		if err != nil {
+			return err
+		}
+		if err := stage.RemoveTree(filepath.Join(home, "registry")); err != nil {
+			return err
+		}
+		if err := stage.RemoveTree(filepath.Join(home, "git")); err != nil {
+			return err
+		}
+		return stage.PruneTarget(filepath.Join(wd, "target"))
+	case "go":
+		cache, mod := goCacheDirs()
+		if err := stage.RemoveTree(cache); err != nil {
+			return err
+		}
+		return stage.RemoveTree(mod)
+	default:
+		return nil
 	}
 }
 

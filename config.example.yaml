@@ -16,9 +16,10 @@ jobs: 16
 # rsync host and the co container. Point url at the tailnet address when the client is another machine.
 ssh: deploy
 container: deploy-co-1
-# stage: pull the cache down, compile here, push it back, delete the local copy
-# remote: compile on the builder. A target/ made there stays there
-# local: compile here and keep the cache
-mode: stage
-# cargo check, including rust-analyzer. remote keeps target/ from growing back on this machine.
-check: remote
+# cloud: compile on the builder. This is the default.
+# cache: pull the cache down, compile here, push it back, delete the local copy
+# local: compile here, upload nothing, delete the local cache afterwards
+# CO=cloud, CO=cache, or CO=local overrides one run.
+mode: cloud
+# cargo check, including rust-analyzer. cloud keeps target/ off this machine.
+check: cloud

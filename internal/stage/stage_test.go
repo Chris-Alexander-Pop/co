@@ -69,18 +69,18 @@ func TestDecide(t *testing.T) {
 		args                   []string
 		want                   string
 	}{
-		{"cargo", "stage", "remote", "", []string{"metadata", "--format-version", "1"}, Pass},
-		{"cargo", "stage", "remote", "", []string{"fmt"}, Pass},
-		{"cargo", "stage", "remote", "", []string{"tree"}, Pass},
-		{"cargo", "stage", "remote", "remote", []string{"fmt"}, Pass},
-		{"cargo", "stage", "remote", "", []string{"check", "-p", "x"}, Remote},
-		{"cargo", "stage", "remote", "", []string{"--offline", "build"}, Stage},
-		{"cargo", "stage", "remote", "", []string{"+nightly", "test"}, Stage},
-		{"cargo", "local", "remote", "local", []string{"build"}, Local},
-		{"cargo", "stage", "local", "", []string{"check"}, Local},
-		{"go", "stage", "remote", "", []string{"env", "GOCACHE"}, Pass},
-		{"go", "stage", "remote", "", []string{"build", "./..."}, Stage},
-		{"go", "stage", "remote", "remote", []string{"test"}, Remote},
+		{"cargo", "cache", "cloud", "", []string{"metadata", "--format-version", "1"}, Pass},
+		{"cargo", "cache", "cloud", "", []string{"fmt"}, Pass},
+		{"cargo", "cache", "cloud", "", []string{"tree"}, Pass},
+		{"cargo", "cache", "cloud", "cloud", []string{"fmt"}, Pass},
+		{"cargo", "cache", "cloud", "", []string{"check", "-p", "x"}, Cloud},
+		{"cargo", "cache", "cloud", "", []string{"--offline", "build"}, Cache},
+		{"cargo", "stage", "remote", "", []string{"+nightly", "test"}, Cache},
+		{"cargo", "local", "cloud", "local", []string{"build"}, Local},
+		{"cargo", "cache", "local", "", []string{"check"}, Local},
+		{"go", "cache", "cloud", "", []string{"env", "GOCACHE"}, Pass},
+		{"go", "cache", "cloud", "", []string{"build", "./..."}, Cache},
+		{"go", "cache", "cloud", "cloud", []string{"test"}, Cloud},
 	}
 	for _, tc := range cases {
 		got, err := Decide(tc.tool, tc.args, tc.mode, tc.check, tc.env)
@@ -91,11 +91,11 @@ func TestDecide(t *testing.T) {
 			t.Fatalf("%s %v: got %s want %s", tc.tool, tc.args, got, tc.want)
 		}
 	}
-	if _, err := Decide("rustc", nil, "stage", "remote", ""); err == nil {
+	if _, err := Decide("rustc", nil, "cache", "cloud", ""); err == nil {
 		t.Fatal("rustc was accepted")
 	}
-	if _, err := Decide("cargo", []string{"build"}, "stage", "remote", "sideways"); err == nil {
-		t.Fatal("bad CO_MODE was accepted")
+	if _, err := Decide("cargo", []string{"build"}, "cache", "cloud", "sideways"); err == nil {
+		t.Fatal("bad CO was accepted")
 	}
 }
 

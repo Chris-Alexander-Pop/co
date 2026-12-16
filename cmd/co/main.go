@@ -40,7 +40,7 @@ func usage() {
 		{"makepkg", "[--no-install] [--bg] [--seed-cache] [--fallback local|cancel]", "build this PKGBUILD on the queue and install it"},
 		{"aur", "upgrade|install [--mode local|compile|cache]", "AUR on the queue, on this machine, or into the builder cache"},
 		{"pkg", "[--mode local|compile|cache] yay|pacman [args...]", "same router the yay and pacman shell functions call"},
-		{"exec", "cargo|go [args...]", "stage, remote, or local compile for Go and Rust"},
+		{"exec", "cargo|go [args...]", "cloud, cache, or local compile for Go and Rust. CO= overrides one run"},
 		{"cache", "adopt", "upload Go and Rust caches, then delete the local copies"},
 		{"status", "[--once]", "live build meter, or one snapshot"},
 		{"finish", "", "install the newest finished build"},

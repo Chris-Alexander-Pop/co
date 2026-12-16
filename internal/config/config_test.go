@@ -7,7 +7,7 @@ func TestCacheModeDefaults(t *testing.T) {
 	if err := c.normalize(); err != nil {
 		t.Fatal(err)
 	}
-	if c.Mode != "stage" || c.Check != "remote" || c.SSH != "deploy" || c.Container != "deploy-co-1" {
+	if c.Mode != "cloud" || c.Check != "cloud" || c.SSH != "deploy" || c.Container != "deploy-co-1" {
 		t.Fatalf("%+v", c)
 	}
 	c.Mode = "sideways"

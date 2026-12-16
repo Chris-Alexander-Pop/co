@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/Chris-Alexander-Pop/co/internal/stage"
 	"gopkg.in/yaml.v3"
 )
 
@@ -25,10 +26,10 @@ type Config struct {
 	SSH string `yaml:"ssh"`
 	// Container is the co-queue container on that host. Empty means deploy-co-1.
 	Container string `yaml:"container"`
-	// Mode is how cargo build/test and go build/test run: stage, remote, or local.
-	// Empty means stage.
+	// Mode is how cargo build/test and go build/test run: cloud, cache, or local.
+	// Empty means cloud. stage and remote still load, as cache and cloud.
 	Mode string `yaml:"mode"`
-	// Check is how cargo check runs. Empty means remote, so rust-analyzer does not refill target/.
+	// Check is how cargo check runs. Empty means cloud, so rust-analyzer does not refill target/.
 	Check string `yaml:"check"`
 }
 
@@ -87,20 +88,20 @@ func (c *Config) normalize() error {
 		c.Container = "deploy-co-1"
 	}
 	if c.Mode == "" {
-		c.Mode = "stage"
+		c.Mode = stage.Cloud
 	}
-	switch c.Mode {
-	case "stage", "remote", "local":
-	default:
-		return fmt.Errorf("mode must be stage, remote, or local, got %q", c.Mode)
+	mode, err := stage.Canonical(c.Mode)
+	if err != nil {
+		return err
 	}
+	c.Mode = mode
 	if c.Check == "" {
-		c.Check = "remote"
+		c.Check = stage.Cloud
 	}
-	switch c.Check {
-	case "stage", "remote", "local":
-	default:
-		return fmt.Errorf("check must be stage, remote, or local, got %q", c.Check)
+	check, err := stage.Canonical(c.Check)
+	if err != nil {
+		return err
 	}
+	c.Check = check
 	return nil
 }

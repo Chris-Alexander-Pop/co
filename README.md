@@ -40,7 +40,7 @@ co makepkg           build the PKGBUILD here and install the package
 co aur upgrade       upgrade AUR packages. Mode comes from pkg_mode, or --mode
 co aur install PKG   install one AUR package the same way
 co pkg yay|pacman    route a package command. The shell yay and pacman functions call this
-co exec cargo|go     stage, remote, or local. mise's cargo and go call this
+co exec cargo|go     cloud, cache, or local. mise's cargo and go call this
 co cache adopt       upload Go and Rust caches, then delete the local copies
 co logs [id]         print the raw build log
 ```
@@ -103,11 +103,11 @@ These caches stay on purpose. They are what make the next build faster:
 
 ## Go and Rust caches
 
-`co exec cargo …` and `co exec go …` keep the compile caches on the builder. mise's `cargo` and `go` are those wrappers: the real compilers are parked in `~/.local/share/co/real`, and `co-ensure-wrappers` puts the wrappers back after a rustup or mise reinstall. `CO_MODE` overrides the config for one run.
+`co exec cargo …` and `co exec go …` are what mise's `cargo` and `go` call. The real compilers are parked in `~/.local/share/co/real`, and `co-ensure-wrappers` puts the wrappers back after a rustup or mise reinstall. `CO` overrides the config for one run (`CO_MODE` still works). The default is `cloud`.
 
-- `mode: stage` pulls the cache down, compiles here, pushes it back, and deletes the local copy only after the upload finishes. This is the default for `build`, `test`, `clippy`, and `install`.
-- `check: remote` compiles `cargo check` on the builder. That is the default, so rust-analyzer does not fill `target/` again. The builder keeps that `target/` under `/var/cache/co/work/<project>`. It is not downloaded. Incremental data is tied to the absolute path that produced it, and the builder path is not this machine's path.
-- `local`, or a builder that cannot be reached, compiles here and leaves the cache here. The next `stage` that can reach the builder uploads it.
+- `cloud` compiles on the builder. `cargo check` does this too, so rust-analyzer does not fill `target/` here. The builder keeps that `target/` under `/var/cache/co/work/<project>`. It is not downloaded.
+- `cache` pulls the cache down, compiles here, pushes it back, and deletes the local copy only after the upload finishes.
+- `local` compiles here, uploads nothing, and deletes the local cargo registry, cargo git checkouts, and `target/` afterwards. Top-level debug and release binaries are put back. A builder that cannot be reached for `cloud` or `cache` compiles here and leaves the cache in place.
 
 A laptop `target/` snapshot is named from `/etc/machine-id`, the project path, and `rustc -vV`. `co cache adopt` uploads the `target/` in the current directory, `~/.cargo/registry`, `~/.cargo/git`, and the Go build and module caches, then deletes those local copies. `~/.cargo/bin` stays. Top-level binaries in `target/debug` and `target/release` are put back so the program you just built still runs.
 
